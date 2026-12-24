@@ -5,10 +5,11 @@ Post-migration script for account_payment_pro 19.0.2.0.0
 Se ejecuta después de que el ORM cargó el nuevo código del módulo.
 
 Qué supone:
-  - El pre-migrate creó columnas x_bkp_* con los valores originales.
-  - counterpart_rate fue renombrado desde counterpart_exchange_rate (pre-migrate)
-    con valores en formato viejo. accounting_rate y counterpart_currency_amount
-    fueron pre-creados con defaults seguros (1.0 y amount respectivamente).
+  - El pre-migrate renombró counterpart_exchange_rate,
+    force_amount_company_currency, write_off_amount y unreconciled_amount
+    a x_bkp_*, con los valores originales.
+  - accounting_rate y counterpart_rate fueron pre-creados con 1.0, y
+    counterpart_currency_amount vacío.
 
 Qué garantiza al terminar:
   - accounting_rate contiene el rate efectivo A/C para cada pago.
@@ -45,21 +46,7 @@ def migrate(cr, version):
     # PASO 1: accounting_rate
     # ══════════════════════════════════════════════════════════════════════════
     # accounting_rate = A/C (formato Odoo: _get_conversion_rate(C, A))
-    # Se computa en 3 sub-pasos ordenados por prioridad.
-
-    # 1a) Misma moneda (A == C) → rate = 1.0
-    cr.execute("""
-        UPDATE account_payment ap
-        SET accounting_rate = 1.0
-        FROM res_company rc
-        WHERE rc.id = ap.company_id
-          AND ap.x_bkp_migrated = TRUE
-          AND ap.currency_id = rc.currency_id;
-    """)
-    _logger.info(
-        "account_payment_pro: [1a] accounting_rate = 1.0 for same-currency (%s rows)",
-        cr.rowcount,
-    )
+    # Misma moneda (A == C) ya arranca en 1.0 desde el pre-migrate.
 
     # 1b) Con cotización forzada (A ≠ C) → rate = amount / force
     if has_bkp_force:
@@ -83,6 +70,8 @@ def migrate(cr, version):
     # 1c) Moneda diferente sin force → tasa histórica desde res_currency_rate
     # _get_conversion_rate(C, A) = A_rate / C_rate.
     # C_rate es siempre 1.0 para la moneda de la compañía, así que = A_rate.
+    # Also withholding only payments (force with amount 0), that 1b cannot compute.
+    # Branches have no rates of their own: Odoo reads the ones of the root company or without company.
     cr.execute(  # pylint: disable=sql-injection
         """
         UPDATE account_payment ap
@@ -90,9 +79,11 @@ def migrate(cr, version):
             (SELECT r.rate
              FROM res_currency_rate r
              WHERE r.currency_id = ap.currency_id
-               AND r.company_id = ap.company_id
+               AND (r.company_id IS NULL
+                    OR r.company_id = ap.company_id
+                    OR r.company_id = split_part(rc.parent_path, '/', 1)::integer)
                AND r.name <= COALESCE(ap.date, CURRENT_DATE)
-             ORDER BY r.name DESC
+             ORDER BY r.company_id = ap.company_id DESC NULLS LAST, r.company_id NULLS LAST, r.name DESC
              LIMIT 1),
             1.0
         )
@@ -102,7 +93,9 @@ def migrate(cr, version):
           AND ap.currency_id != rc.currency_id
           AND (NOT %(has_bkp_force)s
                OR ap.x_bkp_force_amount_company_currency IS NULL
-               OR ap.x_bkp_force_amount_company_currency = 0);
+               OR ap.x_bkp_force_amount_company_currency = 0
+               OR ap.amount IS NULL
+               OR ap.amount = 0);
     """
         % {"has_bkp_force": has_bkp_force}
     )
@@ -163,21 +156,8 @@ def migrate(cr, version):
     # ══════════════════════════════════════════════════════════════════════════
     # Registros que no tenían counterpart_exchange_rate (x_bkp NULL/0) pero
     # ahora tienen counterpart_currency_id poblado por el paso 4.
-    # counterpart_rate sigue con el default 1.0; corregirlo según B1 vs A vs C.
-
-    # 5a) B1 = A → counterpart_rate = 1.0
-    cr.execute("""
-        UPDATE account_payment ap
-        SET counterpart_rate = 1.0
-        WHERE ap.x_bkp_migrated = TRUE
-          AND (ap.counterpart_rate IS NULL OR ap.counterpart_rate = 0)
-          AND ap.counterpart_currency_id IS NOT NULL
-          AND ap.counterpart_currency_id = ap.currency_id;
-    """)
-    _logger.info(
-        "account_payment_pro: [5a] counterpart_rate = 1.0 for B1=A (%s rows)",
-        cr.rowcount,
-    )
+    # counterpart_rate sigue con el valor inicial 1.0, que ya es el correcto
+    # para B1 = A; corregirlo para B1 = C y B1 ≠ A ≠ C.
 
     # 5b) B1 = C y A ≠ C → counterpart_rate = 1/accounting_rate (= C/A)
     bkp_null_condition = (
