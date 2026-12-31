@@ -265,7 +265,7 @@ class TestAccountPaymentProReceiptbookUnitTest(AccountTestInvoicingCommon):
         self.assertFalse(third.made_sequence_gap)
 
         # Removing the middle entry frees its number, so the next one makes the gap.
-        second.button_draft()
+        second.with_context(force_payment_entry_draft=True).button_draft()
         second.with_context(force_delete=True).unlink()
 
         third._update_receiptbook_made_sequence_gap()
@@ -294,7 +294,7 @@ class TestAccountPaymentProReceiptbookUnitTest(AccountTestInvoicingCommon):
 
         # Free the first number of the main receiptbook: only its own successor
         # makes a gap, the other receiptbook is untouched.
-        first.button_draft()
+        first.with_context(force_payment_entry_draft=True).button_draft()
         first.with_context(force_delete=True).unlink()
 
         (second + other_second)._update_receiptbook_made_sequence_gap()
@@ -390,6 +390,24 @@ class TestAccountPaymentProReceiptbookUnitTest(AccountTestInvoicingCommon):
         )
         # Parent keeps 0001-, so the branch bumps to 0002-.
         self.assertEqual(branch_rb.prefix, "0002-")
+
+    def test_branch_receiptbooks_with_archived_document_types(self):
+        """A branch gets its receiptbooks once, even if the document types are archived."""
+        RB = self.env["account.payment.receiptbook"]
+        doc_types = self.env["l10n_latam.document.type"].search(
+            [("internal_type", "in", ["customer_payment", "supplier_payment"])]
+        )
+        doc_types.active = False
+        branch = self._create_branch()
+
+        self.env["account.chart.template"]._create_receiptbooks(branch)
+        receiptbooks = RB.search([("company_id", "=", branch.id)])
+        self.assertEqual(sorted(receiptbooks.mapped("partner_type")), ["customer", "supplier"])
+        self.assertEqual(receiptbooks.mapped("prefix"), ["0002-", "0002-"])
+        self.assertFalse(any(doc_types.mapped("active")), "the document types must stay archived")
+
+        self.env["account.chart.template"]._create_receiptbooks(branch)
+        self.assertEqual(RB.search([("company_id", "=", branch.id)]), receiptbooks)
 
     def test_branch_prefix_collision_migration(self):
         """_resolve_branch_prefix_collisions reassigns the branch and keeps the root."""
